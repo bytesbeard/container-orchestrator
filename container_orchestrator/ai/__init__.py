@@ -1,26 +1,35 @@
-"""AI-powered placement advisor and cluster optimization."""
+"""AI module for intelligent placement optimization."""
 
-from .placement_advisor import PlacementAdvisor
-from .client import AIClient, AIClientError, RateLimitError, APIConnectionError
-from .response_parser import (
-    AdvisorResponse,
-    PlacementSuggestion,
-    ResourceTuning,
-    SchedulingStrategy,
-    ParseError,
-    parse_advisor_response,
+from .client import (
+    AIClient,
+    AIClientError,
+    AIConnectionError,
+    AIRateLimitError,
+    AIResponseError
 )
+from .placement_advisor import (
+    PlacementAdvisor,
+    PlacementAnalysis,
+    PlacementRecommendation,
+    RecommendationPriority
+)
+from .prompts import PromptBuilder
+from .response_parser import ResponseParser, ParseError
 
 __all__ = [
-    "PlacementAdvisor",
+    # Client
     "AIClient",
     "AIClientError",
-    "RateLimitError",
-    "APIConnectionError",
-    "AdvisorResponse",
-    "PlacementSuggestion",
-    "ResourceTuning",
-    "SchedulingStrategy",
+    "AIConnectionError",
+    "AIRateLimitError",
+    "AIResponseError",
+    # Advisor
+    "PlacementAdvisor",
+    "PlacementAnalysis",
+    "PlacementRecommendation",
+    "RecommendationPriority",
+    # Utilities
+    "PromptBuilder",
+    "ResponseParser",
     "ParseError",
-    "parse_advisor_response",
 ]
