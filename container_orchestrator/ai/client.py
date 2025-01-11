@@ -1,23 +1,35 @@
-"""OpenAI client wrapper with connection management and retry logic."""
+"""OpenAI API client wrapper for the placement advisor.
 
-import asyncio
+Provides a unified interface for making API calls with built-in
+error handling, retries, and response caching.
+"""
+
 import os
-from typing import Optional
-from functools import wraps
-import logging
+import time
+from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
 
 try:
-    from openai import AsyncOpenAI, OpenAI, APIError, RateLimitError, APIConnectionError
-    OPENAI_AVAILABLE = True
+    from openai import OpenAI, APIError, RateLimitError, APIConnectionError
+    HAS_OPENAI = True
 except ImportError:
-    OPENAI_AVAILABLE = False
-    AsyncOpenAI = None
+    HAS_OPENAI = False
     OpenAI = None
     APIError = Exception
     RateLimitError = Exception
     APIConnectionError = Exception
 
-logger = logging.getLogger(__name__)
+from .cache import get_cache, ResponseCache
+
+
+@dataclass
+class AIResponse:
+    """Structured response from the AI API."""
+    content: str
+    model: str
+    usage: Dict[str, int]
+    cached: bool = False
+    latency_ms: float = 0.0
 
 
 class AIClientError(Exception):
@@ -25,175 +37,176 @@ class AIClientError(Exception):
     pass
 
 
-class AIConnectionError(AIClientError):
-    """Raised when connection to AI service fails."""
-    pass
-
-
-class AIRateLimitError(AIClientError):
-    """Raised when rate limit is exceeded."""
-    pass
-
-
-class AIResponseError(AIClientError):
-    """Raised when AI response is invalid or unexpected."""
-    pass
-
-
-def retry_with_backoff(max_retries: int = 3, base_delay: float = 1.0):
-    """Decorator for retrying async functions with exponential backoff."""
-    def decorator(func):
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            last_exception = None
-            for attempt in range(max_retries):
-                try:
-                    return await func(*args, **kwargs)
-                except (AIConnectionError, AIRateLimitError) as e:
-                    last_exception = e
-                    if attempt < max_retries - 1:
-                        delay = base_delay * (2 ** attempt)
-                        logger.warning(
-                            f"Attempt {attempt + 1} failed: {e}. "
-                            f"Retrying in {delay:.1f}s..."
-                        )
-                        await asyncio.sleep(delay)
-                    else:
-                        logger.error(f"All {max_retries} attempts failed")
-            raise last_exception
-        return wrapper
-    return decorator
-
-
 class AIClient:
-    """Wrapper for OpenAI API with async support and error handling."""
+    """Wrapper around OpenAI API with caching and retry logic."""
     
-    _instance: Optional['AIClient'] = None
+    DEFAULT_MODEL = "gpt-4-turbo-preview"
+    MAX_RETRIES = 3
+    RETRY_DELAY = 1.0  # seconds
     
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gpt-4-turbo-preview",
-        timeout: float = 30.0
+        model: Optional[str] = None,
+        cache: Optional[ResponseCache] = None,
+        enable_cache: bool = True,
+        cache_ttl: int = 300
     ):
-        if not OPENAI_AVAILABLE:
-            raise ImportError(
-                "openai package is not installed. "
-                "Install it with: pip install openai"
+        """Initialize the AI client.
+        
+        Args:
+            api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
+            model: Model to use for completions
+            cache: Optional custom cache instance
+            enable_cache: Whether to enable response caching
+            cache_ttl: Cache TTL in seconds
+        """
+        if not HAS_OPENAI:
+            raise AIClientError(
+                "OpenAI package not installed. "
+                "Install with: pip install openai"
             )
         
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         if not self.api_key:
             raise AIClientError(
-                "OpenAI API key not provided. Set OPENAI_API_KEY environment "
+                "OpenAI API key not found. Set OPENAI_API_KEY environment "
                 "variable or pass api_key parameter."
             )
         
-        self.model = model
-        self.timeout = timeout
-        self._async_client: Optional[AsyncOpenAI] = None
-        self._sync_client: Optional[OpenAI] = None
+        self.model = model or os.getenv("OPENAI_MODEL", self.DEFAULT_MODEL)
+        self._client = OpenAI(api_key=self.api_key)
+        self._enable_cache = enable_cache
+        self._cache_ttl = cache_ttl
+        self._cache = cache if cache is not None else get_cache(ttl=cache_ttl)
     
-    @classmethod
-    def get_instance(cls, **kwargs) -> 'AIClient':
-        """Get singleton instance of AIClient."""
-        if cls._instance is None:
-            cls._instance = cls(**kwargs)
-        return cls._instance
-    
-    @classmethod
-    def reset_instance(cls):
-        """Reset singleton instance (useful for testing)."""
-        cls._instance = None
-    
-    @property
-    def async_client(self) -> AsyncOpenAI:
-        """Lazy initialization of async client."""
-        if self._async_client is None:
-            self._async_client = AsyncOpenAI(
-                api_key=self.api_key,
-                timeout=self.timeout
-            )
-        return self._async_client
-    
-    @property
-    def sync_client(self) -> OpenAI:
-        """Lazy initialization of sync client."""
-        if self._sync_client is None:
-            self._sync_client = OpenAI(
-                api_key=self.api_key,
-                timeout=self.timeout
-            )
-        return self._sync_client
-    
-    @retry_with_backoff(max_retries=3, base_delay=1.0)
-    async def chat_completion_async(
+    def complete(
         self,
-        messages: list[dict],
+        prompt: str,
+        system_prompt: Optional[str] = None,
         temperature: float = 0.7,
-        max_tokens: int = 2000
-    ) -> str:
-        """Send async chat completion request."""
-        try:
-            response = await self.async_client.chat.completions.create(
+        max_tokens: int = 2000,
+        use_cache: Optional[bool] = None
+    ) -> AIResponse:
+        """Get a completion from the AI model.
+        
+        Args:
+            prompt: The user prompt
+            system_prompt: Optional system prompt for context
+            temperature: Sampling temperature (0-2)
+            max_tokens: Maximum tokens in response
+            use_cache: Override instance cache setting
+            
+        Returns:
+            AIResponse with the completion
+            
+        Raises:
+            AIClientError: On API errors after retries
+        """
+        should_cache = use_cache if use_cache is not None else self._enable_cache
+        
+        # Check cache first
+        if should_cache:
+            cached = self._cache.get(
+                prompt=prompt,
                 model=self.model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens
+                system_prompt=system_prompt,
+                temperature=temperature
             )
-            
-            if not response.choices:
-                raise AIResponseError("Empty response from AI service")
-            
-            content = response.choices[0].message.content
-            if not content:
-                raise AIResponseError("Empty content in AI response")
-            
-            return content
-            
-        except RateLimitError as e:
-            raise AIRateLimitError(f"Rate limit exceeded: {e}") from e
-        except APIConnectionError as e:
-            raise AIConnectionError(f"Connection failed: {e}") from e
-        except APIError as e:
-            raise AIClientError(f"API error: {e}") from e
+            if cached is not None:
+                return AIResponse(
+                    content=cached["content"],
+                    model=cached["model"],
+                    usage=cached["usage"],
+                    cached=True,
+                    latency_ms=0.0
+                )
+        
+        # Build messages
+        messages: List[Dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        
+        # Make API call with retries
+        response = self._call_with_retry(
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens
+        )
+        
+        # Cache the response
+        if should_cache:
+            self._cache.set(
+                prompt=prompt,
+                model=self.model,
+                value={
+                    "content": response.content,
+                    "model": response.model,
+                    "usage": response.usage
+                },
+                ttl=self._cache_ttl,
+                system_prompt=system_prompt,
+                temperature=temperature
+            )
+        
+        return response
     
-    def chat_completion_sync(
+    def _call_with_retry(
         self,
-        messages: list[dict],
-        temperature: float = 0.7,
-        max_tokens: int = 2000
-    ) -> str:
-        """Send synchronous chat completion request."""
-        try:
-            response = self.sync_client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
-            
-            if not response.choices:
-                raise AIResponseError("Empty response from AI service")
-            
-            content = response.choices[0].message.content
-            if not content:
-                raise AIResponseError("Empty content in AI response")
-            
-            return content
-            
-        except RateLimitError as e:
-            raise AIRateLimitError(f"Rate limit exceeded: {e}") from e
-        except APIConnectionError as e:
-            raise AIConnectionError(f"Connection failed: {e}") from e
-        except APIError as e:
-            raise AIClientError(f"API error: {e}") from e
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int
+    ) -> AIResponse:
+        """Make API call with exponential backoff retry."""
+        last_error = None
+        
+        for attempt in range(self.MAX_RETRIES):
+            try:
+                start_time = time.time()
+                
+                response = self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+                
+                latency_ms = (time.time() - start_time) * 1000
+                
+                return AIResponse(
+                    content=response.choices[0].message.content,
+                    model=response.model,
+                    usage={
+                        "prompt_tokens": response.usage.prompt_tokens,
+                        "completion_tokens": response.usage.completion_tokens,
+                        "total_tokens": response.usage.total_tokens
+                    },
+                    cached=False,
+                    latency_ms=latency_ms
+                )
+                
+            except RateLimitError as e:
+                last_error = e
+                delay = self.RETRY_DELAY * (2 ** attempt)
+                time.sleep(delay)
+                
+            except APIConnectionError as e:
+                last_error = e
+                delay = self.RETRY_DELAY * (2 ** attempt)
+                time.sleep(delay)
+                
+            except APIError as e:
+                raise AIClientError(f"API error: {e}") from e
+        
+        raise AIClientError(
+            f"Max retries ({self.MAX_RETRIES}) exceeded. Last error: {last_error}"
+        )
     
-    async def close(self):
-        """Close client connections."""
-        if self._async_client:
-            await self._async_client.close()
-            self._async_client = None
-        if self._sync_client:
-            self._sync_client.close()
-            self._sync_client = None
+    def get_cache_stats(self) -> Dict[str, Any]:
+        """Get cache statistics."""
+        return self._cache.stats()
+    
+    def clear_cache(self) -> None:
+        """Clear the response cache."""
+        self._cache.clear()
