@@ -1,28 +1,33 @@
-"""AI module for intelligent placement advice and optimization.
+"""AI module for intelligent pod placement and cluster analysis."""
 
-This module provides AI-powered analysis of Kubernetes cluster state
-to suggest optimal pod placement strategies and resource allocation.
-"""
-
-from .client import AIClient, AIResponse, AIClientError
-from .placement_advisor import PlacementAdvisor, PlacementRecommendation
+from .base import AIConfig, AIProviderType, BaseAIService, RetryPolicy, AIMetrics
+from .client import AIClient, AIClientError, RateLimitError, AuthenticationError
+from .cache import AdvisorCache
 from .prompts import PromptBuilder
 from .response_parser import ResponseParser, ParseError
-from .cache import ResponseCache, get_cache
+from .placement_advisor import PlacementAdvisor, PlacementRecommendation, SchedulingStrategy
 
 __all__ = [
+    # Base classes
+    "AIConfig",
+    "AIProviderType",
+    "BaseAIService",
+    "RetryPolicy",
+    "AIMetrics",
     # Client
     "AIClient",
-    "AIResponse",
     "AIClientError",
+    "RateLimitError",
+    "AuthenticationError",
+    # Cache
+    "AdvisorCache",
+    # Prompts
+    "PromptBuilder",
+    # Parser
+    "ResponseParser",
+    "ParseError",
     # Advisor
     "PlacementAdvisor",
     "PlacementRecommendation",
-    # Utilities
-    "PromptBuilder",
-    "ResponseParser",
-    "ParseError",
-    # Cache
-    "ResponseCache",
-    "get_cache",
+    "SchedulingStrategy",
 ]

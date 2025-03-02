@@ -1,35 +1,16 @@
-"""OpenAI API client wrapper for the placement advisor.
+"""OpenAI client wrapper with retry logic and error handling."""
 
-Provides a unified interface for making API calls with built-in
-error handling, retries, and response caching.
-"""
-
-import os
+import asyncio
+import logging
 import time
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass
 
-try:
-    from openai import OpenAI, APIError, RateLimitError, APIConnectionError
-    HAS_OPENAI = True
-except ImportError:
-    HAS_OPENAI = False
-    OpenAI = None
-    APIError = Exception
-    RateLimitError = Exception
-    APIConnectionError = Exception
+import openai
+from openai import AsyncOpenAI
 
-from .cache import get_cache, ResponseCache
+from .base import AIConfig, AIProviderType, RetryPolicy, AIMetrics
 
-
-@dataclass
-class AIResponse:
-    """Structured response from the AI API."""
-    content: str
-    model: str
-    usage: Dict[str, int]
-    cached: bool = False
-    latency_ms: float = 0.0
+logger = logging.getLogger(__name__)
 
 
 class AIClientError(Exception):
@@ -37,176 +18,144 @@ class AIClientError(Exception):
     pass
 
 
+class RateLimitError(AIClientError):
+    """Rate limit exceeded."""
+    pass
+
+
+class AuthenticationError(AIClientError):
+    """Authentication failed."""
+    pass
+
+
 class AIClient:
-    """Wrapper around OpenAI API with caching and retry logic."""
+    """Async OpenAI client with retry logic and metrics."""
     
-    DEFAULT_MODEL = "gpt-4-turbo-preview"
-    MAX_RETRIES = 3
-    RETRY_DELAY = 1.0  # seconds
-    
-    def __init__(
-        self,
-        api_key: Optional[str] = None,
-        model: Optional[str] = None,
-        cache: Optional[ResponseCache] = None,
-        enable_cache: bool = True,
-        cache_ttl: int = 300
-    ):
-        """Initialize the AI client.
-        
-        Args:
-            api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
-            model: Model to use for completions
-            cache: Optional custom cache instance
-            enable_cache: Whether to enable response caching
-            cache_ttl: Cache TTL in seconds
-        """
-        if not HAS_OPENAI:
-            raise AIClientError(
-                "OpenAI package not installed. "
-                "Install with: pip install openai"
-            )
-        
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
-        if not self.api_key:
-            raise AIClientError(
-                "OpenAI API key not found. Set OPENAI_API_KEY environment "
-                "variable or pass api_key parameter."
-            )
-        
-        self.model = model or os.getenv("OPENAI_MODEL", self.DEFAULT_MODEL)
-        self._client = OpenAI(api_key=self.api_key)
-        self._enable_cache = enable_cache
-        self._cache_ttl = cache_ttl
-        self._cache = cache if cache is not None else get_cache(ttl=cache_ttl)
-    
-    def complete(
-        self,
-        prompt: str,
-        system_prompt: Optional[str] = None,
-        temperature: float = 0.7,
-        max_tokens: int = 2000,
-        use_cache: Optional[bool] = None
-    ) -> AIResponse:
-        """Get a completion from the AI model.
-        
-        Args:
-            prompt: The user prompt
-            system_prompt: Optional system prompt for context
-            temperature: Sampling temperature (0-2)
-            max_tokens: Maximum tokens in response
-            use_cache: Override instance cache setting
-            
-        Returns:
-            AIResponse with the completion
-            
-        Raises:
-            AIClientError: On API errors after retries
-        """
-        should_cache = use_cache if use_cache is not None else self._enable_cache
-        
-        # Check cache first
-        if should_cache:
-            cached = self._cache.get(
-                prompt=prompt,
-                model=self.model,
-                system_prompt=system_prompt,
-                temperature=temperature
-            )
-            if cached is not None:
-                return AIResponse(
-                    content=cached["content"],
-                    model=cached["model"],
-                    usage=cached["usage"],
-                    cached=True,
-                    latency_ms=0.0
-                )
-        
-        # Build messages
-        messages: List[Dict[str, str]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-        
-        # Make API call with retries
-        response = self._call_with_retry(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens
+    def __init__(self, config: AIConfig):
+        self.config = config
+        self._client: Optional[AsyncOpenAI] = None
+        self._metrics = AIMetrics()
+        self._retry_policy = RetryPolicy(
+            max_attempts=config.retry_attempts,
+            base_delay=config.retry_delay,
+            retryable_exceptions=(openai.RateLimitError, openai.APIConnectionError),
         )
-        
-        # Cache the response
-        if should_cache:
-            self._cache.set(
-                prompt=prompt,
-                model=self.model,
-                value={
-                    "content": response.content,
-                    "model": response.model,
-                    "usage": response.usage
-                },
-                ttl=self._cache_ttl,
-                system_prompt=system_prompt,
-                temperature=temperature
-            )
-        
-        return response
     
-    def _call_with_retry(
+    async def initialize(self) -> None:
+        """Initialize the OpenAI client."""
+        if self._client is not None:
+            return
+        
+        client_kwargs = {
+            "api_key": self.config.api_key,
+            "timeout": self.config.timeout,
+        }
+        
+        if self.config.api_base:
+            client_kwargs["base_url"] = self.config.api_base
+        
+        self._client = AsyncOpenAI(**client_kwargs)
+        logger.info(f"AI client initialized with model: {self.config.model}")
+    
+    async def close(self) -> None:
+        """Close the client connection."""
+        if self._client:
+            await self._client.close()
+            self._client = None
+            logger.info("AI client closed")
+    
+    @property
+    def metrics(self) -> AIMetrics:
+        """Get client metrics."""
+        return self._metrics
+    
+    async def complete(
         self,
         messages: List[Dict[str, str]],
-        temperature: float,
-        max_tokens: int
-    ) -> AIResponse:
-        """Make API call with exponential backoff retry."""
-        last_error = None
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        response_format: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Generate a completion with retry logic."""
+        if self._client is None:
+            await self.initialize()
         
-        for attempt in range(self.MAX_RETRIES):
+        temperature = temperature if temperature is not None else self.config.temperature
+        max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+        
+        attempt = 0
+        last_exception = None
+        
+        while attempt < self._retry_policy.max_attempts:
             try:
                 start_time = time.time()
                 
-                response = self._client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
+                kwargs = {
+                    "model": self.config.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                
+                if response_format:
+                    kwargs["response_format"] = response_format
+                
+                response = await self._client.chat.completions.create(**kwargs)
                 
                 latency_ms = (time.time() - start_time) * 1000
+                tokens_used = response.usage.total_tokens if response.usage else 0
                 
-                return AIResponse(
-                    content=response.choices[0].message.content,
-                    model=response.model,
-                    usage={
-                        "prompt_tokens": response.usage.prompt_tokens,
-                        "completion_tokens": response.usage.completion_tokens,
-                        "total_tokens": response.usage.total_tokens
-                    },
-                    cached=False,
-                    latency_ms=latency_ms
+                self._metrics.record_request(
+                    success=True,
+                    tokens=tokens_used,
+                    latency_ms=latency_ms,
                 )
                 
-            except RateLimitError as e:
-                last_error = e
-                delay = self.RETRY_DELAY * (2 ** attempt)
-                time.sleep(delay)
+                content = response.choices[0].message.content
+                logger.debug(f"Completion successful: {tokens_used} tokens, {latency_ms:.2f}ms")
+                return content
                 
-            except APIConnectionError as e:
-                last_error = e
-                delay = self.RETRY_DELAY * (2 ** attempt)
-                time.sleep(delay)
-                
-            except APIError as e:
-                raise AIClientError(f"API error: {e}") from e
+            except openai.RateLimitError as e:
+                last_exception = RateLimitError(str(e))
+                logger.warning(f"Rate limit hit, attempt {attempt + 1}")
+            except openai.AuthenticationError as e:
+                self._metrics.record_request(success=False)
+                raise AuthenticationError(f"Authentication failed: {e}")
+            except openai.APIConnectionError as e:
+                last_exception = AIClientError(f"Connection error: {e}")
+                logger.warning(f"Connection error, attempt {attempt + 1}")
+            except Exception as e:
+                self._metrics.record_request(success=False)
+                raise AIClientError(f"Unexpected error: {e}")
+            
+            if self._retry_policy.should_retry(last_exception, attempt):
+                delay = self._retry_policy.get_delay(attempt)
+                logger.info(f"Retrying in {delay:.2f}s...")
+                await asyncio.sleep(delay)
+                attempt += 1
+            else:
+                break
         
-        raise AIClientError(
-            f"Max retries ({self.MAX_RETRIES}) exceeded. Last error: {last_error}"
+        self._metrics.record_request(success=False)
+        raise last_exception or AIClientError("Max retries exceeded")
+    
+    async def complete_json(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """Generate a JSON completion."""
+        return await self.complete(
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
         )
     
-    def get_cache_stats(self) -> Dict[str, Any]:
-        """Get cache statistics."""
-        return self._cache.stats()
+    async def __aenter__(self):
+        await self.initialize()
+        return self
     
-    def clear_cache(self) -> None:
-        """Clear the response cache."""
-        self._cache.clear()
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
